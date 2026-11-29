@@ -1,5 +1,5 @@
 name: Attribution private build
-on:
+"on":
   workflow_dispatch:
     inputs:
       source_sha:
@@ -13,7 +13,23 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.13']
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: qa-only-password
+          POSTGRES_DB: proappic_qa_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-retries 10
     steps:
       - name: Validate immutable source
         env:
@@ -25,44 +41,99 @@ jobs:
           ref: ${{ inputs.source_sha }}
           ssh-key: ${{ secrets.ATTRIBUTION_REPO_DEPLOY_KEY }}
           persist-credentials: false
+          show-progress: false
           path: private-source
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
-      - name: Validate private application without publishing source or logs
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install isolated QA dependencies
         working-directory: private-source
+        run: |
+          umask 077
+          python -m pip install --disable-pip-version-check 'psycopg[binary]==3.2.13' 'sqlglot==28.0.0' cryptography segno > "$RUNNER_TEMP/private-dependencies.log" 2>&1 || {
+            echo 'QA dependency installation failed; diagnostics remain private.'
+            exit 1
+          }
+      - name: Run full private suite, JavaScript and PostgreSQL regressions
+        working-directory: private-source
+        env:
+          PROAPPIC_TEST_DATABASE: postgresql://postgres:qa-only-password@localhost:5432/proappic_qa_ci
         shell: bash
         run: |
           set +e
-          python -m unittest discover -s tests -q > "$RUNNER_TEMP/private-tests.log" 2>&1
-          result=$?
-          if [ "$result" -ne 0 ]; then
-            echo 'Private Python test suite FAILED; detailed logs deliberately not published.'
-            exit "$result"
+          umask 077
+          python - <<'PY' > "$RUNNER_TEMP/private-postgres-setup.log" 2>&1
+          import os,psycopg,postgres_json
+          with psycopg.connect(os.environ['PROAPPIC_TEST_DATABASE']) as db:
+              postgres_json.install(db)
+          PY
+          setup_result=$?
+          if [ "$setup_result" -ne 0 ]; then
+            echo 'Isolated PostgreSQL setup failed; diagnostics remain private.'
+            exit "$setup_result"
           fi
-          python -m compileall -q . > "$RUNNER_TEMP/private-compile.log" 2>&1 || exit 1
-          git diff --check || exit 1
-          echo 'Private Python suite and compilation PASSED. No deployment or real-store proof claimed.'
+          python -m unittest discover -s tests -q > "$RUNNER_TEMP/private-tests.log" 2>&1
+          test_result=$?
+          node tests/test_admin_response.js > "$RUNNER_TEMP/private-javascript.log" 2>&1
+          js_result=$?
+          python -m compileall -q . > "$RUNNER_TEMP/private-compile.log" 2>&1
+          compile_result=$?
+          git diff --check > "$RUNNER_TEMP/private-diff.log" 2>&1
+          diff_result=$?
+          export test_result js_result compile_result diff_result
+          python - <<'PY'
+          import json,os,pathlib,re
+          body=(pathlib.Path(os.environ['RUNNER_TEMP'])/'private-tests.log').read_text(errors='replace')
+          counts=re.findall(r'^Ran ([0-9]+) tests? in ([0-9.]+)s$',body,re.M)
+          summary={'tests':int(counts[-1][0]) if counts else None,
+                   'unit_exit':int(os.environ['test_result']),
+                   'javascript_exit':int(os.environ['js_result']),
+                   'compile_exit':int(os.environ['compile_result']),
+                   'whitespace_exit':int(os.environ['diff_result']),
+                   'isolated_postgresql':True}
+          print(json.dumps(summary))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as out:
+              out.write('Private-source QA results (no source, test names or raw logs published):\n\n')
+              out.write(json.dumps(summary)+'\n')
+          PY
+          if [ "$test_result" -ne 0 ] || [ "$js_result" -ne 0 ] || [ "$compile_result" -ne 0 ] || [ "$diff_result" -ne 0 ]; then
+            echo 'Private platform QA FAILED; use encrypted diagnostics.'
+            exit 1
+          fi
+          echo 'Full suite, PostgreSQL coverage, JavaScript regression and compilation PASSED.'
       - name: Encrypt private diagnostic evidence
         if: failure()
         env:
           EVIDENCE_KEY: ${{ secrets.ATTRIBUTION_CI_EVIDENCE_KEY }}
         run: |
+          umask 077
           mkdir -p encrypted-evidence
-          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/private-tests.log" -out encrypted-evidence/tests.log.enc -pass env:EVIDENCE_KEY
+          python - <<'PY'
+          import os,pathlib,tarfile
+          folder=pathlib.Path(os.environ['RUNNER_TEMP'])
+          with tarfile.open(folder/'private-diagnostics.tar.gz','w:gz') as archive:
+              for path in folder.glob('private-*.log'):
+                  archive.add(path,arcname=path.name)
+          PY
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/private-diagnostics.tar.gz" -out encrypted-evidence/diagnostics.enc -pass env:EVIDENCE_KEY
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: encrypted-attribution-diagnostics
+          name: encrypted-attribution-diagnostics-${{ matrix.python }}
           path: encrypted-evidence/
-          retention-days: 3
-      - name: Remove private checkout and logs
+          retention-days: 1
+      - name: Remove private checkout and raw diagnostic material
         if: always()
         run: |
-          python - <<'CLEANUP'
-          import os, shutil
+          python - <<'PY'
+          import os,shutil
           from pathlib import Path
-          shutil.rmtree('private-source', ignore_errors=True)
-          for name in ('private-tests.log', 'private-compile.log'):
-              (Path(os.environ['RUNNER_TEMP']) / name).unlink(missing_ok=True)
-          CLEANUP
+          shutil.rmtree('private-source',ignore_errors=True)
+          folder=Path(os.environ['RUNNER_TEMP'])
+          for pattern in ('private-*.log','private-diagnostics.tar.gz'):
+              for path in folder.glob(pattern):
+                  path.unlink(missing_ok=True)
+          PY
