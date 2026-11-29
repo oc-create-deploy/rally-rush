@@ -89,7 +89,11 @@ jobs:
           import json,os,pathlib,re
           body=(pathlib.Path(os.environ['RUNNER_TEMP'])/'private-tests.log').read_text(errors='replace')
           counts=re.findall(r'^Ran ([0-9]+) tests? in ([0-9.]+)s$',body,re.M)
+          outcomes=re.findall(r'^(?:OK|FAILED)(?: \(([^)]*)\))?$',body,re.M)
+          outcome=outcomes[-1] if outcomes else ''
+          skipped=re.search(r'skipped=([0-9]+)',outcome)
           summary={'tests':int(counts[-1][0]) if counts else None,
+                   'skipped':int(skipped[1]) if skipped else 0,
                    'unit_exit':int(os.environ['test_result']),
                    'javascript_exit':int(os.environ['js_result']),
                    'compile_exit':int(os.environ['compile_result']),
