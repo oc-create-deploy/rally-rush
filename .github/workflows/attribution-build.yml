@@ -1,4 +1,5 @@
 name: Attribution private build
+run-name: Proappic QA · ${{ inputs.source_sha }}
 "on":
   workflow_dispatch:
     inputs:
