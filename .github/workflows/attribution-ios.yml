@@ -1,0 +1,78 @@
+name: Proappic private iOS Simulator validation
+run-name: Proappic iOS QA · ${{ inputs.source_sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact private iOS SDK commit
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: proappic-ios-validation
+  cancel-in-progress: false
+jobs:
+  simulator:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Validate immutable source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: '[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          repository: oc-create-deploy/attribution-sdk-ios
+          ref: ${{ inputs.source_sha }}
+          ssh-key: ${{ secrets.ATTRIBUTION_IOS_REPO_DEPLOY_KEY }}
+          persist-credentials: false
+          show-progress: false
+          path: private-source
+      - name: Compile and execute private iOS XCTest suite
+        working-directory: private-source
+        shell: bash
+        run: |
+          umask 077
+          xcodebuild -version
+          xcrun simctl list devices available -j > "$RUNNER_TEMP/devices.json"
+          device=$(python3 - <<'PY'
+          import json,os,pathlib
+          data=json.loads((pathlib.Path(os.environ['RUNNER_TEMP'])/'devices.json').read_text())
+          phones=[d['udid'] for runtime,ds in data['devices'].items() if 'iOS' in runtime for d in ds if d['name'].startswith('iPhone') and d.get('isAvailable')]
+          if not phones:raise SystemExit('No iPhone Simulator available')
+          print(phones[0])
+          PY
+          )
+          xcrun simctl boot "$device" > "$RUNNER_TEMP/private-boot.log" 2>&1 || true
+          xcrun simctl bootstatus "$device" -b >> "$RUNNER_TEMP/private-boot.log" 2>&1
+          set +e
+          xcodebuild -scheme AttributionSDK -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO -derivedDataPath "$RUNNER_TEMP/ios-derived" CODE_SIGNING_ALLOWED=NO test > "$RUNNER_TEMP/private-ios.log" 2>&1
+          result=$?
+          export result
+          python3 - <<'PY'
+          import json,os,pathlib,re
+          body=(pathlib.Path(os.environ['RUNNER_TEMP'])/'private-ios.log').read_text(errors='replace')
+          counts=re.findall(r'Executed (\d+) tests?, with (\d+) failures?',body)
+          n,f=map(int,counts[-1]) if counts else (0,0)
+          ok=int(os.environ['result'])==0 and n>=10 and f==0 and '** TEST SUCCEEDED **' in body
+          summary={'tests_executed':n,'failures':f,'xcodebuild_exit':int(os.environ['result']),'simulator_passed':ok,'physical_device_validated':False,'app_store_attribution_validated':False}
+          print(json.dumps(summary))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as out:out.write(json.dumps(summary)+'\n')
+          raise SystemExit(0 if ok else 1)
+          PY
+      - name: Encrypt diagnostics without publishing private source or raw logs
+        if: failure()
+        env:
+          EVIDENCE_KEY: ${{ secrets.ATTRIBUTION_CI_EVIDENCE_KEY }}
+        shell: bash
+        run: |
+          umask 077
+          mkdir -p encrypted-evidence
+          tar -czf "$RUNNER_TEMP/diagnostics.tar.gz" -C "$RUNNER_TEMP" private-ios.log private-boot.log 2>/dev/null || true
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/diagnostics.tar.gz" -out encrypted-evidence/diagnostics.enc -pass env:EVIDENCE_KEY
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: encrypted-proappic-ios-diagnostics
+          path: encrypted-evidence/diagnostics.enc
+          retention-days: 1
