@@ -6,6 +6,13 @@ on:
       source_sha:
         description: Exact immutable private source commit
         required: true
+      platforms:
+        description: JSON platform list (android and/or ios)
+        default: '["android","ios"]'
+      play_release_bundle:
+        description: Build production unsigned Android AAB
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -16,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [android, ios]
+        platform: ${{ fromJSON(inputs.platforms || '["android","ios"]') }}
     runs-on: ${{ matrix.platform == 'ios' && 'macos-15' || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
@@ -45,6 +52,7 @@ jobs:
         working-directory: private-source
         env:
           NATIVE_PLATFORM: ${{ matrix.platform }}
+          PLAY_RELEASE_BUNDLE: ${{ inputs.play_release_bundle && '1' || '0' }}
         shell: bash
         run: |
           umask 077
