@@ -1,0 +1,76 @@
+name: Private cross-platform game validation
+run-name: Private game QA · ${{ inputs.source_sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact immutable private source commit
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: private-merge-game
+  cancel-in-progress: false
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [android, ios]
+    runs-on: ${{ matrix.platform == 'ios' && 'macos-15' || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - name: Validate immutable source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: '[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          repository: oc-create-deploy/pup-pile
+          ref: ${{ inputs.source_sha }}
+          ssh-key: ${{ secrets.PUP_PILE_REPO_DEPLOY_KEY }}
+          persist-credentials: false
+          show-progress: false
+          path: private-source
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        if: matrix.platform == 'android'
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Private build and validation
+        id: build
+        working-directory: private-source
+        env:
+          NATIVE_PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          umask 077
+          set +e
+          bash scripts/validate-native.sh > "$RUNNER_TEMP/private-build.log" 2>&1
+          result=$?
+          echo "native_build_exit=$result platform=$NATIVE_PLATFORM" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$result"
+      - name: Encrypt private diagnostics and build output
+        if: always() && steps.build.outcome != 'skipped'
+        env:
+          EVIDENCE_KEY: ${{ secrets.ATTRIBUTION_CI_EVIDENCE_KEY }}
+        shell: bash
+        run: |
+          umask 077
+          mkdir -p encrypted-evidence "$RUNNER_TEMP/native-package"
+          cp "$RUNNER_TEMP/private-build.log" "$RUNNER_TEMP/native-package/build.log" 2>/dev/null || true
+          tar -czf "$RUNNER_TEMP/private-package.tar.gz" -C "$RUNNER_TEMP/native-package" .
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/private-package.tar.gz" -out encrypted-evidence/private-package.enc -pass env:EVIDENCE_KEY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: encrypted-native-${{ matrix.platform }}
+          path: encrypted-evidence/private-package.enc
+          retention-days: 1
+      - name: Remove private source and raw output
+        if: always()
+        shell: bash
+        run: rm -rf private-source "$RUNNER_TEMP/native-package" "$RUNNER_TEMP/pup-derived" "$RUNNER_TEMP/private-build.log" "$RUNNER_TEMP/private-package.tar.gz"
