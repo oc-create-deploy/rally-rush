@@ -1,0 +1,77 @@
+name: Pup Pile private TestFlight
+run-name: Pup Pile iOS · ${{ inputs.source_sha }} · build ${{ inputs.build_number }}
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        required: true
+        description: Exact private source commit
+      build_number:
+        required: true
+        default: '4'
+        description: Unique App Store build number
+permissions:
+  contents: read
+concurrency:
+  group: pup-pile-testflight
+  cancel-in-progress: false
+jobs:
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 50
+    steps:
+      - name: Validate input
+        env:
+          SHA: ${{ inputs.source_sha }}
+          BUILD: ${{ inputs.build_number }}
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ && "$BUILD" =~ ^[0-9]+$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          repository: oc-create-deploy/pup-pile
+          ref: ${{ inputs.source_sha }}
+          ssh-key: ${{ secrets.PUP_PILE_REPO_DEPLOY_KEY }}
+          persist-credentials: false
+          show-progress: false
+          path: private-source
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: brew install xcodegen
+      - name: Private simulator acceptance and signed upload
+        id: release
+        working-directory: private-source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+          PUP_CERT: ${{ secrets.PUP_PILE_CERT }}
+          PUP_PASSWORD: ${{ secrets.PUP_PILE_PASSWORD }}
+          PUP_PROFILE: ${{ secrets.PUP_PILE_PROFILE }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          umask 077
+          set +e
+          bash scripts/release-ios.sh > "$RUNNER_TEMP/pup-release.log" 2>&1
+          result=$?
+          echo "release_exit=$result build=$BUILD_NUMBER" >> "$GITHUB_STEP_SUMMARY"
+          exit "$result"
+      - name: Encrypt private diagnostics
+        if: always() && steps.release.outcome != 'skipped'
+        env:
+          EVIDENCE_KEY: ${{ secrets.PUP_PILE_IOS_EVIDENCE_KEY }}
+        run: |
+          umask 077
+          mkdir -p encrypted-evidence "$RUNNER_TEMP/native-package"
+          cp "$RUNNER_TEMP/pup-release.log" "$RUNNER_TEMP/native-package/release.log" 2>/dev/null || true
+          tar -czf "$RUNNER_TEMP/pup-package.tar.gz" -C "$RUNNER_TEMP/native-package" .
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/pup-package.tar.gz" -out encrypted-evidence/pup-ios.enc -pass env:EVIDENCE_KEY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pup-pile-private-ios-evidence
+          path: encrypted-evidence/pup-ios.enc
+          retention-days: 1
+      - name: Remove private source and disposable output
+        if: always()
+        run: rm -rf private-source "$RUNNER_TEMP/native-package" "$RUNNER_TEMP/pup-derived" "$RUNNER_TEMP/PupPile.xcresult" "$RUNNER_TEMP/PupPile.xcarchive" "$RUNNER_TEMP/pup-export" "$RUNNER_TEMP/pup-release.log" "$RUNNER_TEMP/pup-package.tar.gz" "$RUNNER_TEMP/distribution.p12" "$RUNNER_TEMP/profile.mobileprovision"
