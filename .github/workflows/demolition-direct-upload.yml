@@ -1,0 +1,86 @@
+name: Demolition Atlas direct TestFlight upload
+run-name: Demolition Atlas upload · ${{ inputs.source_sha }} · ${{ inputs.build_number }}
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        required: true
+        description: Exact private source SHA
+      build_number:
+        required: true
+        default: '18'
+      upload:
+        type: boolean
+        default: true
+        description: Direct upload explicitly requested while Simulator QA runs
+permissions:
+  contents: read
+concurrency:
+  group: demolition-atlas-direct-upload
+  cancel-in-progress: false
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 65
+    steps:
+      - name: Validate immutable input
+        env:
+          SHA: ${{ inputs.source_sha }}
+          BUILD: ${{ inputs.build_number }}
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ && "$BUILD" =~ ^[0-9]+$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          repository: oc-create-deploy/demolition-atlas
+          ref: ${{ inputs.source_sha }}
+          ssh-key: ${{ secrets.DEMOLITION_ATLAS_DEPLOY_KEY }}
+          persist-credentials: false
+          show-progress: false
+          path: app
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.5'
+          channel: stable
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Sign and upload with verified push entitlement
+        id: upload
+        if: inputs.upload
+        working-directory: app
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          umask 077
+          python3 -m venv "$RUNNER_TEMP/atlas-venv"
+          "$RUNNER_TEMP/atlas-venv/bin/pip" install --quiet pyjwt cryptography requests
+          set +e
+          "$RUNNER_TEMP/atlas-venv/bin/python" scripts/sign-upload.py > "$RUNNER_TEMP/atlas-sign.log" 2>&1
+          result=$?
+          echo "Signing/upload exit=$result" >> "$GITHUB_STEP_SUMMARY"
+          exit "$result"
+      - name: Encrypt private diagnostics and native screenshots
+        if: always()
+        env:
+          EVIDENCE_KEY: ${{ secrets.DEMOLITION_ATLAS_EVIDENCE_KEY }}
+        run: |
+          umask 077
+          mkdir -p "$RUNNER_TEMP/atlas-package" encrypted
+          cp "$RUNNER_TEMP/atlas-native.log" "$RUNNER_TEMP/atlas-sign.log" "$RUNNER_TEMP/atlas-package/" 2>/dev/null || true
+          cp -R "$RUNNER_TEMP/atlas-evidence" "$RUNNER_TEMP/atlas-package/" 2>/dev/null || true
+          tar -czf "$RUNNER_TEMP/atlas-package.tar.gz" -C "$RUNNER_TEMP/atlas-package" .
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/atlas-package.tar.gz" -out encrypted/atlas.enc -pass env:EVIDENCE_KEY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: demolition-atlas-private-evidence
+          path: encrypted/atlas.enc
+          retention-days: 1
+      - name: Remove private source, signing assets and raw output
+        if: always()
+        run: rm -rf app "$RUNNER_TEMP/atlas-evidence" "$RUNNER_TEMP/atlas-package" "$RUNNER_TEMP/atlas-package.tar.gz" "$RUNNER_TEMP/atlas-signing" "$RUNNER_TEMP/atlas-native.log" "$RUNNER_TEMP/atlas-sign.log"
