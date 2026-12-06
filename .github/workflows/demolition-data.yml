@@ -20,7 +20,7 @@ jobs:
           set -euo pipefail
           set +x
           BASE=https://demolition-atlas.ocvault1779174149-fb2.workers.dev
-          for source in seattle nyc; do
+          for source in seattle nyc wikidata; do
             curl --fail --silent --show-error --max-time 80 -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/v1/admin/sync?source=$source" -o /dev/null
             curl --fail --silent --show-error --max-time 80 -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/v1/admin/sync?source=$source&backfill=1" -o /dev/null
           done
