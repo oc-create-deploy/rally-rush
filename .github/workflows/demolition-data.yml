@@ -1,0 +1,28 @@
+name: Demolition Atlas source refresh
+on:
+  schedule:
+    - cron: '13,28,43,58 * * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: demolition-atlas-data
+  cancel-in-progress: false
+jobs:
+  refresh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Refresh source batches and process notification outbox
+        env:
+          ADMIN_TOKEN: ${{ secrets.DEMOLITION_ATLAS_ADMIN_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          BASE=https://demolition-atlas.ocvault1779174149-fb2.workers.dev
+          for source in seattle nyc; do
+            curl --fail --silent --show-error --max-time 80 -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/v1/admin/sync?source=$source" -o /dev/null
+            curl --fail --silent --show-error --max-time 80 -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/v1/admin/sync?source=$source&backfill=1" -o /dev/null
+          done
+          curl --fail --silent --show-error --max-time 60 -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/v1/admin/notify" -o /dev/null
+          echo 'Source refresh and outbox invocation completed; publisher health is reported by /v1/coverage.' >> "$GITHUB_STEP_SUMMARY"
