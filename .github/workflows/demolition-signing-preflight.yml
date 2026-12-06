@@ -1,0 +1,48 @@
+name: Demolition Atlas Apple provisioning preflight
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        required: true
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: oc-create-deploy/demolition-atlas
+          ref: ${{ inputs.source_sha }}
+          ssh-key: ${{ secrets.DEMOLITION_ATLAS_DEPLOY_KEY }}
+          persist-credentials: false
+          show-progress: false
+          path: app
+      - name: Check private Apple destination and push capability
+        working-directory: app
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          PREFLIGHT_ONLY: '1'
+          EVIDENCE_KEY: ${{ secrets.DEMOLITION_ATLAS_EVIDENCE_KEY }}
+        run: |
+          umask 077
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet pyjwt cryptography requests
+          set +e
+          "$RUNNER_TEMP/venv/bin/python" scripts/sign-upload.py > "$RUNNER_TEMP/provisioning.log" 2>&1
+          result=$?
+          mkdir -p ../encrypted
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/provisioning.log" -out ../encrypted/preflight.enc -pass env:EVIDENCE_KEY
+          echo "Provisioning preflight exit=$result" >> "$GITHUB_STEP_SUMMARY"
+          exit "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: demolition-atlas-provisioning-evidence
+          path: encrypted/preflight.enc
+          retention-days: 1
+      - if: always()
+        run: rm -rf app "$RUNNER_TEMP/provisioning.log"
